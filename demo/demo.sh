@@ -65,5 +65,10 @@ req POST "/claims?at=not-a-timestamp"
 req PATCH "/sites/3/window" \
   -d '{"window_start":"23:00","window_end":"01:00"}'
 
+say "7. Schedule-cache cap status (each site keeps at most 8 local days)"
+req GET /cache/stats
+req GET "/sites/1/cache"
+
 echo
 echo "Demo finished. UI docs: ${BASE_URL}/docs"
+echo "Cache-cap / old-volume cleanup walkthrough: ./demo/cache_cap_demo.sh"

@@ -10,6 +10,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+# Demo requests + the old-volume seeding/cleanup verification scripts are
+# shipped in the image so an old data volume can be reproduced/seeded with
+# `docker compose run --rm dispatch-api python /app/demo/seed_old_volume.py`.
+COPY demo ./demo
 
 RUN mkdir -p /data
 VOLUME ["/data"]

@@ -91,6 +91,26 @@ class Database:
         finally:
             conn.close()
 
+    @contextmanager
+    def write_transaction(self):
+        """Yield a connection inside an explicit ``BEGIN IMMEDIATE`` write
+        transaction.  Commits on success, rolls back on error, always closes.
+
+        Used by the resumable cache sweeper so candidate selection and the
+        day/segment deletion are one atomic write batch."""
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            else:
+                conn.execute("COMMIT")
+        finally:
+            conn.close()
+
     def init(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         with self._lock, self.connection() as conn:

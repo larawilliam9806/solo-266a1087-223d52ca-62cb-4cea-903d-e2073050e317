@@ -1,0 +1,24 @@
+# VCS / local tooling
+.git/
+.gitignore
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+
+# Local SQLite volumes and verification artifacts (the container keeps its
+# own database in the named volume mounted at /data)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.out
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store

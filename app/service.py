@@ -19,6 +19,18 @@ from .scheduling import (
 UTC = timezone.utc
 WINDOW_FLOOR_MIN = 1  # a window must contain at least one minute
 
+# The materialized schedule is a disposable cache: every (site, local day)
+# row in daily_windows plus its window_segments can be recomputed from the
+# site's current window and the IANA timezone.  The cache is bounded to this
+# many local days PER SITE so long drill histories cannot grow SQLite without
+# limit.  Eviction is oldest-local-date first, with the site's real current
+# local day pinned (drills using an arbitrary ?at= must never evict it).
+DEFAULT_CACHE_MAX_DAYS = 8
+# Old-volume cleanup runs in small committed batches: one batch deletes at
+# most this many excess days per site per transaction, so live claims keep
+# running and an interrupted sweep simply resumes from the rows left behind.
+DEFAULT_CLEANUP_BATCH_DAYS = 25
+
 
 def now_utc() -> datetime:
     return datetime.now(tz=UTC).replace(microsecond=0)
@@ -45,8 +57,15 @@ def validate_window(start_min: int, end_min: int) -> None:
 
 
 class Service:
-    def __init__(self, db: Database):
+    def __init__(
+        self,
+        db: Database,
+        cache_max_days: int = DEFAULT_CACHE_MAX_DAYS,
+        cleanup_batch_days: int = DEFAULT_CLEANUP_BATCH_DAYS,
+    ):
         self.db = db
+        self.cache_max_days = max(1, int(cache_max_days))
+        self.cleanup_batch_days = max(1, int(cleanup_batch_days))
 
     # ------------------------------------------------------------------ sites
 
@@ -140,6 +159,10 @@ class Service:
             (site["id"], day_str),
         ).fetchone()
         if row is not None and row["window_ver"] == site["window_ver"]:
+            # Keep the bounded cache honest even when this day was already
+            # materialized (e.g. a legacy over-limit volume before the
+            # background sweep catches up).  The requested day is protected.
+            self.enforce_cache_cap(conn, site, keep_dates=(day_str,))
             return row
 
         tz = get_timezone(site["timezone"])
@@ -179,10 +202,15 @@ class Service:
                     format_utc(seg_end),
                 ),
             )
-        return conn.execute(
+        row = conn.execute(
             "SELECT * FROM daily_windows WHERE site_id = ? AND local_date = ?",
             (site["id"], day_str),
         ).fetchone()
+        # The day just (re)generated must survive this request even when
+        # inserting it overflowed the cap; the real local today is pinned
+        # inside enforce_cache_cap as well.
+        self.enforce_cache_cap(conn, site, keep_dates=(day_str,))
+        return row
 
     def ensure_current_days(self, conn: sqlite3.Connection, at: datetime) -> None:
         """Materialize today's local window for every site (set-based claim)."""
@@ -191,6 +219,273 @@ class Service:
             tz = get_timezone(site["timezone"])
             day = local_date_at(at, tz)
             self.ensure_day(conn, site, day)
+
+    # ------------------------------------------------------------- cache cap
+
+    def real_local_date(
+        self, site: sqlite3.Row, now: datetime | None = None
+    ) -> date:
+        """The site's REAL current local calendar date from the wall clock.
+
+        This deliberately uses real UTC now, never the ``at`` override of a
+        drill request, so historical/future drill access cannot redefine the
+        pinned "today" that must not be evicted.
+        """
+        instant = now or now_utc()
+        return local_date_at(instant, get_timezone(site["timezone"]))
+
+    def cache_stats(self, now: datetime | None = None) -> dict:
+        """Per-site retained-day counts and cap status (observability/demo)."""
+        instant = now or now_utc()
+        with self.db.connection() as conn:
+            sites = conn.execute("SELECT * FROM sites ORDER BY id").fetchall()
+            site_stats: list[dict] = []
+            for site in sites:
+                counts = conn.execute(
+                    """
+                    SELECT COUNT(*) AS days,
+                           MIN(local_date) AS oldest,
+                           MAX(local_date) AS newest
+                      FROM daily_windows
+                     WHERE site_id = ?
+                    """,
+                    (site["id"],),
+                ).fetchone()
+                seg_count = conn.execute(
+                    "SELECT COUNT(*) AS n FROM window_segments WHERE site_id = ?",
+                    (site["id"],),
+                ).fetchone()["n"]
+                pinned = self.real_local_date(site, instant).isoformat()
+                days = counts["days"]
+                site_stats.append(
+                    {
+                        "site_id": site["id"],
+                        "code": site["code"],
+                        "timezone": site["timezone"],
+                        "cached_days": days,
+                        "segment_rows": seg_count,
+                        "oldest_local_date": counts["oldest"],
+                        "newest_local_date": counts["newest"],
+                        "real_today_local_date": pinned,
+                        "max_days": self.cache_max_days,
+                        "over_limit": days > self.cache_max_days,
+                    }
+                )
+        return {
+            "max_days_per_site": self.cache_max_days,
+            "utc_now": format_utc(instant),
+            "sites": site_stats,
+        }
+
+    def cache_days(self, site_id: int) -> dict:
+        """List the local days currently retained in the cache for a site
+        (oldest first), together with per-day segment counts."""
+        with self.db.connection() as conn:
+            site = conn.execute(
+                "SELECT * FROM sites WHERE id = ?", (site_id,)
+            ).fetchone()
+            if site is None:
+                raise KeyError(f"site {site_id} not found")
+            rows = conn.execute(
+                """
+                SELECT dw.local_date, dw.status,
+                       (SELECT COUNT(*) FROM window_segments ws
+                         WHERE ws.site_id = dw.site_id
+                           AND ws.local_date = dw.local_date) AS seg_count
+                  FROM daily_windows dw
+                 WHERE dw.site_id = ?
+                 ORDER BY dw.local_date ASC
+                """,
+                (site_id,),
+            ).fetchall()
+        return {
+            "site_id": site["id"],
+            "code": site["code"],
+            "timezone": site["timezone"],
+            "max_days": self.cache_max_days,
+            "cached_days": len(rows),
+            "days": [
+                {
+                    "local_date": r["local_date"],
+                    "status": r["status"],
+                    "segment_rows": r["seg_count"],
+                }
+                for r in rows
+            ],
+        }
+
+    @staticmethod
+    def _delete_cache_days(
+        conn: sqlite3.Connection, site_id: int, dates: list[str]
+    ) -> int:
+        """Evict whole local days: each ``daily_windows`` row and all of its
+        ``window_segments`` rows are deleted together in the caller's
+        transaction (co-atomic retention/eviction).  ``dispatches`` is never
+        touched — dispatched tasks stay queryable forever."""
+        if not dates:
+            return 0
+        marks = ",".join("?" for _ in dates)
+        params: list = [site_id, *dates]
+        conn.execute(
+            f"DELETE FROM window_segments "
+            f"WHERE site_id = ? AND local_date IN ({marks})",
+            params,
+        )
+        conn.execute(
+            f"DELETE FROM daily_windows "
+            f"WHERE site_id = ? AND local_date IN ({marks})",
+            params,
+        )
+        return len(dates)
+
+    @staticmethod
+    def _eviction_candidates(
+        conn: sqlite3.Connection,
+        site_id: int,
+        *,
+        protected: tuple[str, ...] | list[str],
+        limit: int,
+    ) -> list[str]:
+        """Oldest local dates available for eviction, excluding protected
+        dates (real today pin and/or the day currently being served)."""
+        protected = tuple(dict.fromkeys(d for d in protected if d))
+        if protected:
+            marks = ",".join("?" for _ in protected)
+            rows = conn.execute(
+                f"""
+                SELECT local_date FROM daily_windows
+                 WHERE site_id = ?
+                   AND local_date NOT IN ({marks})
+                 ORDER BY local_date ASC
+                 LIMIT ?
+                """,
+                [site_id, *protected, limit],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT local_date FROM daily_windows
+                 WHERE site_id = ?
+                 ORDER BY local_date ASC
+                 LIMIT ?
+                """,
+                (site_id, limit),
+            ).fetchall()
+        return [r["local_date"] for r in rows]
+
+    def enforce_cache_cap(
+        self,
+        conn: sqlite3.Connection,
+        site: sqlite3.Row,
+        *,
+        keep_dates: tuple[str, ...] | list[str] = (),
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Trim one site's cache to at most ``cache_max_days`` inside the
+        caller's transaction.
+
+        Eviction is oldest-local-date first.  The site's real current local
+        day is always pinned and ``keep_dates`` (the day the current request
+        is reading/materializing) is exempt, so a schedule query or claim can
+        never lose the day it just produced.  Returns the evicted dates.
+        """
+        total = conn.execute(
+            "SELECT COUNT(*) AS c FROM daily_windows WHERE site_id = ?",
+            (site["id"],),
+        ).fetchone()["c"]
+        if total <= self.cache_max_days:
+            return []
+        pinned = self.real_local_date(site, now).isoformat()
+        protected = [pinned, *keep_dates]
+        dates = self._eviction_candidates(
+            conn,
+            site["id"],
+            protected=protected,
+            limit=total - self.cache_max_days,
+        )
+        self._delete_cache_days(conn, site["id"], dates)
+        return dates
+
+    def cleanup_sweep(
+        self,
+        *,
+        batch_days: int | None = None,
+        now: datetime | None = None,
+    ) -> dict:
+        """One resumable cleanup pass over all sites.
+
+        For each over-cap site a single oldest-first batch of at most
+        ``batch_days`` excess days is deleted in its own
+        ``BEGIN IMMEDIATE`` transaction.  Because every batch is committed
+        independently and the next pass re-derives what is still over limit,
+        a process interruption / restart simply continues the cleanup.  Short
+        batches plus the process write lock let concurrent claims proceed.
+        """
+        batch = (
+            self.cleanup_batch_days
+            if batch_days is None
+            else max(1, int(batch_days))
+        )
+        instant = now or now_utc()
+        result: dict = {
+            "sites_checked": 0,
+            "sites_over_limit": 0,
+            "days_deleted": 0,
+            "sites": [],
+        }
+        with self.db.connection() as conn:
+            sites = conn.execute("SELECT * FROM sites ORDER BY id").fetchall()
+        for site in sites:
+            result["sites_checked"] += 1
+            with self.db.lock, self.db.write_transaction() as conn:
+                total = conn.execute(
+                    "SELECT COUNT(*) AS c FROM daily_windows WHERE site_id = ?",
+                    (site["id"],),
+                ).fetchone()["c"]
+                if total <= self.cache_max_days:
+                    continue
+                result["sites_over_limit"] += 1
+                pinned = self.real_local_date(site, instant).isoformat()
+                take = min(batch, total - self.cache_max_days)
+                dates = self._eviction_candidates(
+                    conn, site["id"], protected=[pinned], limit=take
+                )
+                deleted = self._delete_cache_days(conn, site["id"], dates)
+                result["days_deleted"] += deleted
+                result["sites"].append(
+                    {
+                        "site_id": site["id"],
+                        "code": site["code"],
+                        "evicted_dates": dates,
+                        "cached_days_after": total - deleted,
+                    }
+                )
+        return result
+
+    def cleanup_until_settled(
+        self,
+        *,
+        batch_days: int | None = None,
+        now: datetime | None = None,
+        max_rounds: int = 10000,
+    ) -> dict:
+        """Repeat batched sweeps until every site is within the cap.
+
+        Used by tests, verification scripts and optional operators; the
+        running service performs one sweep per janitor tick instead.
+        """
+        aggregate: dict = {"rounds": 0, "days_deleted": 0, "sweeps": []}
+        for _ in range(max_rounds):
+            sweep = self.cleanup_sweep(batch_days=batch_days, now=now)
+            aggregate["rounds"] += 1
+            aggregate["days_deleted"] += sweep["days_deleted"]
+            aggregate["sweeps"].append(sweep)
+            if sweep["sites_over_limit"] == 0:
+                break
+        else:  # pragma: no cover - defensive
+            raise RuntimeError("cache cleanup did not settle within max_rounds")
+        aggregate["stats"] = self.cache_stats(now=now)
+        return aggregate
 
     # ------------------------------------------------------------------ claim
 

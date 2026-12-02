@@ -7,6 +7,12 @@ services:
       - "8000:8000"
     environment:
       BACKUP_DB_PATH: /data/backups.db
+      # Schedule cache bound: at most this many local days per site
+      # (daily_windows + window_segments evicted together, real local today
+      # pinned, old over-limit volumes drained by the resumable janitor).
+      SCHEDULE_CACHE_MAX_DAYS: "8"
+      CACHE_SWEEP_INTERVAL_SECONDS: "1"
+      CACHE_CLEANUP_BATCH_DAYS: "25"
     volumes:
       - backup-data:/data
     restart: unless-stopped
